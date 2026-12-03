@@ -1,9 +1,14 @@
 package vn.rikkei.jobmatch.application;
 
 import java.time.LocalDateTime;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import vn.rikkei.jobmatch.common.BadRequestException;
 import vn.rikkei.jobmatch.common.BusinessException;
 import vn.rikkei.jobmatch.common.ResourceNotFoundException;
 import vn.rikkei.jobmatch.job.Job;
@@ -12,6 +17,13 @@ import vn.rikkei.jobmatch.job.JobRepository;
 @Service
 @Transactional
 public class ApplicationService {
+
+    private static final Set<String> VALID_STATUSES = Set.of("SUBMITTED", "REVIEWING", "REJECTED", "HIRED");
+
+    private static final Map<String, Set<String>> ALLOWED_TRANSITIONS = Map.of(
+            "SUBMITTED", Set.of("REVIEWING", "REJECTED"),
+            "REVIEWING", Set.of("REJECTED", "HIRED")
+    );
 
     private final ApplicationRepository applicationRepository;
     private final JobRepository jobRepository;
@@ -37,5 +49,43 @@ public class ApplicationService {
         a.setStatus("SUBMITTED");
         a.setAppliedAt(LocalDateTime.now().withNano(0));
         return ApplicationResponse.from(applicationRepository.save(a));
+    }
+
+    @Transactional
+    public ApplicationResponse updateStatus(Long id, UpdateStatusRequest req) {
+        JobApplication app = applicationRepository.findById(id)
+                .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy hồ sơ id=" + id));
+        String currentStatus = app.getStatus();
+        String targetStatus = req.status();
+        Set<String> allowed = ALLOWED_TRANSITIONS.getOrDefault(currentStatus, Set.of());
+        if (!allowed.contains(targetStatus)) {
+            throw new BusinessException(HttpStatus.CONFLICT, "INVALID_TRANSITION",
+                    "Không thể chuyển trạng thái hồ sơ từ " + currentStatus + " sang " + targetStatus);
+        }
+        app.setStatus(targetStatus);
+        if ("HIRED".equals(targetStatus)) {
+            Job job = app.getJob();
+            job.setStatus("CLOSED");
+            jobRepository.save(job);
+        }
+        return ApplicationResponse.from(applicationRepository.save(app));
+    }
+
+    @Transactional(readOnly = true)
+    public List<ApplicationResponse> getByJobId(Long jobId, String status) {
+        if (!jobRepository.existsById(jobId)) {
+            throw new ResourceNotFoundException("Không tìm thấy tin tuyển dụng id=" + jobId);
+        }
+        List<JobApplication> list;
+        if (status == null || status.isBlank()) {
+            list = applicationRepository.findByJobIdOrderByAppliedAtAscIdAsc(jobId);
+        } else {
+            String normalized = status.trim().toUpperCase(Locale.ROOT);
+            if (!VALID_STATUSES.contains(normalized)) {
+                throw new BadRequestException("Trạng thái hồ sơ không hợp lệ: " + status);
+            }
+            list = applicationRepository.findByJobIdAndStatusOrderByAppliedAtAscIdAsc(jobId, normalized);
+        }
+        return list.stream().map(ApplicationResponse::from).toList();
     }
 }
